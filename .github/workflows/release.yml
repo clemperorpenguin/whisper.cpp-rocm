@@ -135,6 +135,64 @@ jobs:
           path: whisper-bin-ubuntu-${{ matrix.build }}.tar.gz
           name: whisper-bin-ubuntu-${{ matrix.build }}.tar.gz
 
+  musl-cpu:
+    runs-on: ${{ matrix.os }}
+    needs: determine-tag
+    if: ${{ needs.determine-tag.outputs.should_release == 'true' }}
+
+    strategy:
+      matrix:
+        include:
+          - build: x64
+            os: ubuntu-22.04
+          - build: arm64
+            os: ubuntu-22.04-arm
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      # the ubuntu artifacts need glibc, so build in Alpine to link musl instead.
+      # libgcc/libstdc++ are static and OpenMP is off, because Alpine ships those
+      # in separate packages that a minimal target may not have
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.24 sh -euxc '
+            apk add --no-cache build-base cmake git linux-headers
+
+            # the workspace belongs to the runner user, not to root in here
+            git config --global --add safe.directory /src
+
+            cmake -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_RPATH="\$ORIGIN" \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++" \
+              -DCMAKE_SHARED_LINKER_FLAGS="-static-libgcc -static-libstdc++" \
+              -DCMAKE_MODULE_LINKER_FLAGS="-static-libgcc -static-libstdc++" \
+              -DGGML_BACKEND_DL=ON \
+              -DGGML_NATIVE=OFF \
+              -DGGML_OPENMP=OFF \
+              ${{ matrix.build == 'x64' && '-DGGML_CPU_ALL_VARIANTS=ON' || '-DGGML_CPU_ARM_ARCH=armv8-a' }}
+            cmake --build build --config Release -j $(nproc)
+
+            # root wrote the build tree, let the runner user pack it
+            chmod -R a+rwX build
+          '
+
+      - name: Pack artifacts
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czvf whisper-bin-musl-${{ matrix.build }}.tar.gz \
+            --transform "s,^\.,whisper-bin-musl-${{ matrix.build }}," \
+            -C ./build/bin .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          path: whisper-bin-musl-${{ matrix.build }}.tar.gz
+          name: whisper-bin-musl-${{ matrix.build }}.tar.gz
+
   windows:
     runs-on: windows-latest
     needs: determine-tag
@@ -591,6 +649,7 @@ jobs:
     needs:
       - determine-tag
       - ubuntu-cpu
+      - musl-cpu
       - ios-xcode-build
       - windows
       - windows-blas
